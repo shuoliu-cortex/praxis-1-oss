@@ -12,6 +12,13 @@ There are two recipes. Pick by your rig first, then by your GPUs:
 |---|---|---|---|---|---|
 | **A new rig** (another arm, other cameras, other poses or gripper) | full fine-tune | the base `praxis-1-base` + new action heads | all weights | `configs/finetune_base.yaml` | one node of 8 80 GB GPUs, about 15 hours measured |
 | **The DROID rig, a new task** | LoRA | the single-arm `praxis-1-droid` | LoRA adapters of the action expert | `configs/finetune_droid_lora.yaml` | one 80 GB GPU (65 GiB measured), about 5 hours; more GPUs optional |
+| **The bimanual YAM rig, a new task** | LoRA | the bimanual `praxis-1-yam` | LoRA adapters of the action expert | `configs/finetune_yam_lora.yaml` | not measured: three tiles give about 1.7x the video tokens of DROID; run the overfit check first |
+
+The bimanual windows read a spec with one pose and one gripper column per
+arm and three views; "Bimanual rigs" in `praxis/train/data.py` gives the
+layout, and each window is the inverse of the serve decode
+(`tests/test_train_data_bimanual.py`). The bimanual rig has LoRA only: the
+norm statistics and head scripts below are for the single-arm rig.
 
 - A new rig needs the full fine-tune. Its action heads and its normalization
   are new, and the trunk must learn its cameras and its motion. LoRA keeps

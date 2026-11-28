@@ -1,5 +1,11 @@
 """Training windows of the single-arm checkpoint from the DROID dataset.
 
+The same windows serve the bimanual checkpoint (``"embodiment": "bimanual"``):
+the spec then names the pose columns of each arm and three views, the canvas
+is the one of the bimanual serve path (:func:`praxis.bimanual.canvas_clip`)
+and the actions and proprio are 20-D, left arm then right arm. See
+"Bimanual rigs" below.
+
 The dataset gives endless random training windows. The recipe matches the
 DROID training data of the checkpoint:
 
@@ -62,6 +68,17 @@ DROID MP4 file of each camera (``recordings/MP4/<serial>.mp4`` of the raw
 release) at the video path of the episode, for example as a link. The section
 "Data" of the README tells how to make this tree.
 
+Bimanual rigs (``praxis-1-yam``): the spec gives one pose and one gripper
+column per arm (a list of two references, left then right) and three views
+(top, wrist left, wrist right). The poses are the grasp-site poses of the
+arms in the one rig frame of the checkpoint (``pose_frame: "rig"``). Each
+arm is relative to its own anchor (:func:`praxis.bimanual.pose16_to_20d`),
+so a window is the inverse of :func:`praxis.bimanual.rel20_to_wire`. The
+views go through the fit rule of the serve path: send them at their native
+16:10 aspect. The normalization and the heads stay those of the checkpoint
+(a LoRA fine-tune); ``scripts/compute_norm_stats.py`` and
+``scripts/init_heads.py`` are for the single-arm rig.
+
 Use ``DataLoader(dataset, batch_size=None)``, because the dataset gives one
 window per item. Each call of ``__iter__`` starts the same sequence again.
 Use a new ``seed`` to get new windows, for example after a resume.
@@ -94,6 +111,7 @@ from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from torch.utils.data import IterableDataset, get_worker_info
 
+from praxis import bimanual
 from praxis.robot_io import ASPECT_TOL, contiguous_chunk_geometry, pose8_to_10d
 from praxis.single_arm import (
     canvas_size,
@@ -117,7 +135,10 @@ OBSERVED: tuple[str, str] = (
 COMMANDED: tuple[str, str] = ("action.cartesian_position", "action.gripper_position")
 SUCCESS = "is_episode_successful"
 TIMESTAMP = "timestamp"
+#: The action dims of one arm. A bimanual row holds two arms.
 ACTION_DIM = 10
+#: The values of a pose8 row ``[xyz3, quat_wxyz4, grip1]`` of one arm.
+POSE8 = 8
 
 # Every VAL_EVERY-th episode (by episode_index) is a validation episode.
 VAL_EVERY = 50
@@ -173,13 +194,16 @@ class ColumnRef:
 
 @dataclass
 class DatasetSpec:
-    """The columns of a single-arm LeRobot v2.x dataset (``data.spec`` of the run config).
+    """The columns of a LeRobot v2.x dataset (``data.spec`` of the run config).
 
     The defaults are the columns of DROID. For another single-arm rig, give
-    the columns of your dataset:
+    the columns of your dataset. For the bimanual rig, give each pose and
+    gripper reference as a list of two references, left arm then right arm,
+    and three views:
 
     * ``views``: the video keys of the exterior camera and the wrist camera,
-      in this order (left tile, right tile).
+      in this order (left tile, right tile). Bimanual: top, wrist left and
+      wrist right (:data:`praxis.bimanual.VIEWS`).
     * ``observed_pose`` and ``commanded_pose``: the flange pose of each row,
       3 position values (metres) and the rotation in the format ``rotation``.
       ``observed_*`` is the measured state, ``commanded_*`` the action. A
@@ -202,10 +226,10 @@ class DatasetSpec:
     """
 
     views: tuple[str, ...] = VIEWS
-    observed_pose: str = OBSERVED[0]
-    observed_gripper: str = OBSERVED[1]
-    commanded_pose: str = COMMANDED[0]
-    commanded_gripper: str = COMMANDED[1]
+    observed_pose: str | tuple[str, ...] = OBSERVED[0]
+    observed_gripper: str | tuple[str, ...] = OBSERVED[1]
+    commanded_pose: str | tuple[str, ...] = COMMANDED[0]
+    commanded_gripper: str | tuple[str, ...] = COMMANDED[1]
     rotation: str = "euler_xyz"
     gripper_range: tuple[float, float] = (0.0, 1.0)
     success: str | None = SUCCESS
@@ -213,8 +237,22 @@ class DatasetSpec:
 
     def __post_init__(self) -> None:
         self.views = tuple(str(v) for v in self.views)
-        if len(self.views) != 2:
-            raise ValueError(f"spec.views needs 2 video keys, got {self.views}")
+        refs = []
+        for name in ("observed_pose", "observed_gripper", "commanded_pose", "commanded_gripper"):
+            value = getattr(self, name)
+            value = (str(value),) if isinstance(value, str) else tuple(str(v) for v in value)
+            setattr(self, name, value)
+            refs.append(value)
+        if len({len(r) for r in refs}) != 1 or len(refs[0]) not in (1, 2):
+            raise ValueError(
+                "spec pose and gripper references need one entry per arm (1 or 2), "
+                f"the same for all four: {refs}"
+            )
+        views = 2 if self.arms == 1 else len(bimanual.VIEWS)
+        if len(self.views) != views:
+            raise ValueError(
+                f"spec.views needs {views} video keys for {self.arms} arm(s), got {self.views}"
+            )
         if self.rotation not in ROTATIONS:
             raise ValueError(
                 f"spec.rotation must be one of {sorted(ROTATIONS)}, got {self.rotation!r}"
@@ -229,14 +267,23 @@ class DatasetSpec:
         for ref in self.pose_refs():
             ColumnRef.parse(ref)
 
-    def pose_refs(self) -> tuple[str, str, str, str]:
-        """The observed pose, observed gripper, commanded pose and commanded gripper."""
+    @property
+    def arms(self) -> int:
+        """The number of arms: 1 (single-arm rig) or 2 (bimanual rig)."""
+        return len(self.observed_pose)
+
+    def arm_refs(self, arm: int) -> tuple[str, str, str, str]:
+        """The observed pose, observed gripper, commanded pose and commanded gripper of one arm."""
         return (
-            self.observed_pose,
-            self.observed_gripper,
-            self.commanded_pose,
-            self.commanded_gripper,
+            self.observed_pose[arm],
+            self.observed_gripper[arm],
+            self.commanded_pose[arm],
+            self.commanded_gripper[arm],
         )
+
+    def pose_refs(self) -> tuple[str, ...]:
+        """The four references of each arm, arm after arm."""
+        return tuple(r for arm in range(self.arms) for r in self.arm_refs(arm))
 
     def check_widths(self, features: Mapping[str, Mapping[str, object]]) -> None:
         """Check the values per row of each pose column against ``rotation``.
@@ -248,7 +295,7 @@ class DatasetSpec:
         in every episode.
         """
         pose = 3 + ROTATIONS[self.rotation]
-        wants = (pose, 1, pose, 1)
+        wants = (pose, 1, pose, 1) * self.arms
         for ref, want in zip(self.pose_refs(), wants, strict=True):
             col = ColumnRef.parse(ref)
             shape = features.get(col.name, {}).get("shape")
@@ -291,12 +338,15 @@ class TrainingWindow:
 
 @dataclass
 class DroidEpisode:
-    """The pose streams of one episode as pose8 rows ``[xyz3, quat_wxyz4, grip1]``."""
+    """The pose streams of one episode as pose8 rows ``[xyz3, quat_wxyz4, grip1]``.
+
+    A bimanual episode holds one pose8 block per arm, left then right (pose16).
+    """
 
     index: int
     prompt: str
-    observed: np.ndarray  # (T, 8) float32
-    commanded: np.ndarray  # (T, 8) float32
+    observed: np.ndarray  # (T, 8) float32, (T, 16) bimanual
+    commanded: np.ndarray  # (T, 8) float32, (T, 16) bimanual
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +466,27 @@ def rig_pose8(
 # ---------------------------------------------------------------------------
 # Window start
 # ---------------------------------------------------------------------------
+
+
+def rows_to_10d(rows: np.ndarray, anchor: np.ndarray | None = None) -> np.ndarray:
+    """Convert pose8 rows of one or more arms to 10-D rows per arm (float32).
+
+    ``rows`` is ``(..., 8 * arms)``; ``anchor`` the anchor pose of each arm in
+    the same layout. Each arm block goes through
+    :func:`praxis.robot_io.pose8_to_10d`, so one arm is the single-arm rows
+    and two arms are :func:`praxis.bimanual.pose16_to_20d`.
+    """
+    arms = rows.shape[-1] // POSE8
+    if rows.shape[-1] != POSE8 * arms or arms < 1:
+        raise ValueError(f"pose rows need 8 values per arm, got {rows.shape}")
+    out = [
+        pose8_to_10d(
+            rows[..., POSE8 * a : POSE8 * (a + 1)],
+            None if anchor is None else anchor[..., POSE8 * a : POSE8 * (a + 1)],
+        )
+        for a in range(arms)
+    ]
+    return np.concatenate(out, axis=-1).astype(np.float32)
 
 
 def episode_duration(n_frames: int, fps: float) -> float:
@@ -558,8 +629,15 @@ class DroidWindowDataset(IterableDataset):
             raise ValueError(f"split must be 'train' or 'val', got {split!r}")
         if not 0 <= rank < world_size:
             raise ValueError(f"rank {rank} is not in [0, {world_size})")
-        if int(config["action_space"]["dim"]) != ACTION_DIM:
-            raise ValueError(f"the single-arm rig needs a {ACTION_DIM}-D action space")
+        self.bimanual = config.get("embodiment") == "bimanual"
+        arms = 2 if self.bimanual else 1
+        if spec.arms != arms:
+            raise ValueError(
+                f"the checkpoint has {arms} arm(s) ({config.get('embodiment')!r}); "
+                f"the spec names the columns of {spec.arms}"
+            )
+        if int(config["action_space"]["dim"]) != ACTION_DIM * arms:
+            raise ValueError(f"the rig needs a {ACTION_DIM * arms}-D action space")
         chunking = config["chunking"]
         self.action_chunk = int(chunking["action_chunk"])
         n_chunks = int(chunking["n_chunks"])
@@ -574,12 +652,13 @@ class DroidWindowDataset(IterableDataset):
         if int(chunking.get("window_frames", self.window_frames)) != self.window_frames:
             raise ValueError(f"chunking.window_frames is not {self.window_frames}")
         self.fps = float(chunking["grid_hz"])
-        tile_h, width = canvas_size(config)
+        tile_h, width = (bimanual.canvas_size if self.bimanual else canvas_size)(config)
         self.tile = (tile_h, width // len(spec.views))
         self.aspect_tol = float(config["video"].get("aspect_tol", ASPECT_TOL))
         self.antialias = bool(config["video"].get("antialias", False))
-        if config.get("pose_frame") != "flange":
-            raise ValueError("the windows need the config pose_frame 'flange'")
+        frame = "rig" if self.bimanual else "flange"
+        if config.get("pose_frame") != frame:
+            raise ValueError(f"the windows need the config pose_frame {frame!r}")
         self.source = str(source)
         self.seed, self.rank = int(seed), int(rank)
         self.cache_dir = cache_dir
@@ -721,17 +800,22 @@ class DroidWindowDataset(IterableDataset):
                 spec.gripper_range,
             )
 
+        # One pose8 block per arm, arm after arm: (T, 8) or (T, 16).
+        arms = [spec.arm_refs(a) for a in range(spec.arms)]
         return DroidEpisode(
             index=index,
             prompt=self.prompts[index],
-            observed=pose8(spec.observed_pose, spec.observed_gripper),
-            commanded=pose8(spec.commanded_pose, spec.commanded_gripper),
+            observed=np.concatenate([pose8(r[0], r[1]) for r in arms], axis=1),
+            commanded=np.concatenate([pose8(r[2], r[3]) for r in arms], axis=1),
         )
 
     def window_poses(
         self, episode: DroidEpisode, anchor: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return the actions ``(T, 10)`` and the proprio ``(K, 10)`` of a window.
+        """Return the actions ``(T, A)`` and the proprio ``(K, A)`` of a window.
+
+        ``A`` is 10 per arm. Each arm is relative to its own anchor pose, as
+        :func:`praxis.bimanual.pose16_to_20d` decodes it.
 
         These are the ``actions_rel`` and ``proprio_abs`` of
         :meth:`load_window`, without the video.
@@ -742,22 +826,31 @@ class DroidWindowDataset(IterableDataset):
         obs, cmd = episode.observed, episode.commanded
         starts = [anchor + off for off, _ in self.geometry]
         actions = [
-            pose8_to_10d(cmd[sk : sk + ln], anchor8=obs[sk])
+            rows_to_10d(cmd[sk : sk + ln], anchor=obs[sk])
             for sk, (_, ln) in zip(starts, self.geometry, strict=True)
         ]
-        return np.concatenate(actions, axis=0), pose8_to_10d(obs[starts])
+        return np.concatenate(actions, axis=0), rows_to_10d(obs[starts])
 
     def load_window(self, episode: DroidEpisode, anchor: int) -> TrainingWindow:
         """Build the window of ``episode`` that starts at frame ``anchor``."""
         actions, proprio = self.window_poses(episode, anchor)
         stop = anchor + self.window_frames
-        ext, wrist = (
+        stacks = [
             read_frames(self._file(self._video(episode.index, v)), anchor, stop)
             for v in self.spec.views
-        )
-        clip = tile_clip(
-            ext, wrist, *self.tile, self.aspect_tol, antialias=self.antialias
-        )
+        ]
+        if self.bimanual:
+            # The canvas of the bimanual serve path: the fit rule per view.
+            clip = bimanual.canvas_clip(
+                dict(zip(bimanual.VIEWS, stacks, strict=True)),
+                *self.tile,
+                self.aspect_tol,
+                antialias=self.antialias,
+            )
+        else:
+            clip = tile_clip(
+                *stacks, *self.tile, self.aspect_tol, antialias=self.antialias
+            )
         return TrainingWindow(
             frames=clip[0].permute(1, 0, 2, 3).to(torch.uint8).contiguous(),
             prompt=episode.prompt,
