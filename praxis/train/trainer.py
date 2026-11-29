@@ -766,12 +766,34 @@ class Trainer:
         later = [d.name for d in out.glob("step-*") if _save_step(d.name) > self.step]
         if later and s.save:  # a save at one of these steps would fail
             raise FileExistsError(f"{out} holds saves of later steps: {sorted(later)}")
+        # Optional Weights & Biases logging: on when WANDB_PROJECT is set (rank 0 only).
+        run = None
+        if self.rank == 0 and os.environ.get("WANDB_PROJECT"):
+            import wandb
+
+            config = asdict(s) if dataclasses.is_dataclass(s) else {}
+            run = wandb.init(
+                project=os.environ["WANDB_PROJECT"],
+                name=os.environ.get("WANDB_NAME", out.name),
+                dir=str(out),
+                config={**config, "out_dir": str(out)},
+                resume="allow",
+            )
         while self.step < s.steps:
             metrics = self.train_step(next_batch)
             if self.rank == 0 and (self.step % s.log_every == 0 or self.step == 1):
                 print(_format(metrics), flush=True)
                 with (out / "metrics.jsonl").open("a") as f:
                     f.write(json.dumps(metrics) + "\n")
+                if run is not None:
+                    run.log(
+                        {
+                            k: v
+                            for k, v in metrics.items()
+                            if isinstance(v, (int, float))
+                        },
+                        step=self.step,
+                    )
             if not s.save:
                 continue
             if self.step % s.save_every == 0 or self.step == s.steps:
