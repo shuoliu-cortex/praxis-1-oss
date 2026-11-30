@@ -7,8 +7,10 @@ config is `configs/finetune_yam_put_bottles_lora.yaml`.
 Result in one line: 3,000 steps in 5 h 10 min, 36.0 GiB peak per GPU, no
 non-finite loss; the action loss fell from about 0.044 at step 1 to 0.019
 (mean of steps 2,501 to 3,000). In the ABC sim, the save of step 3,000
-succeeds in 12 of 20 episodes and puts 64 of 81 bottles in the bin, where
-`praxis-1-yam` succeeds in none (see "Closed-loop evaluation").
+succeeds in 12 of 20 episodes and puts 64 of 81 bottles in the bin. Zero-shot
+`praxis-1-yam` and a LoRA on the action expert only both put no bottle in
+the bin; this run adds the backbone adapters and trains 3,000 steps
+instead of 1,200 (see "Closed-loop evaluation").
 
 ## Start and data
 
@@ -141,16 +143,24 @@ configs/eval_praxis.yaml`) against `praxis.serve` on the save of step 3,000.
 | Prompt | `put the plastic bottles in the bin` (the prompt of the training data) |
 | Success | every bottle of the scene in the bin |
 
-| Policy | Success | Bottles in the bin |
-|---|---|---|
-| `praxis-1-yam` (no fine-tune) | 0 / 20 | 0 |
-| LoRA on the action expert only (rank 16, 1,200 steps, a first try) | 0 / 4 (stopped) | 0 |
-| **This run, step 3,000** | **12 / 20 (60 %)** | **64 / 81 (79 %)**, mean progress 0.82 |
+| Policy | LoRA targets | Steps | Episodes | Success | Bottles in the bin |
+|---|---|---|---|---|---|
+| `praxis-1-yam`, zero-shot | none | 0 | 20 | 0 | 0 / 81 |
+| LoRA, action expert only | `[expert]`, rank 16 | 1,200 | 4 (stopped) | 0 | 0 / 18 |
+| **LoRA, action expert and backbone (this run)** | `[expert, backbone_attention]`, rank 16 | 3,000 | 20 | **12 (60 %)** | **64 / 81 (79 %)**, mean progress 0.82 |
 
-The episodes 0 to 9 of `praxis-1-yam` use the same scenes as this run. Its
-episodes 10 to 19 ran again on scene seed 20260521 after a dropped
-connection; none of its 20 episodes put a bottle in the bin. The
-expert-only LoRA reached the bottles but grasped none.
+Zero-shot, the arms wander over the table, the grippers stay half closed
+(commands of 0.3 to 0.7), and one arm goes 6 cm below the table top and
+drags the bin. The expert-only LoRA (`configs/finetune_yam_lora.yaml`, the
+same data) moves the arms to the bottles but grasps none; we stopped it
+after 4 episodes (scenes 0 to 3 of this run). The difference between the
+two LoRAs is the backbone adapters (and 3,000 against 1,200 steps): with a
+frozen backbone, the action expert does not get what it needs from the sim
+views.
+
+The zero-shot run covers the same 20 scenes as this run (it ran in two
+blocks of 10 after a dropped connection; the bottle counts match scene by
+scene, 81 in all).
 
 Per episode (step 3,000):
 
