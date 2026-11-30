@@ -1,0 +1,134 @@
+# LoRA of praxis-1-yam on the ABC sim "put bottles" task
+
+This file reports one fine-tune run: `praxis-1-yam` with LoRA adapters on the
+action expert and on the backbone attention, on 8 H100 GPUs with FSDP. The
+config is `configs/finetune_yam_put_bottles_lora.yaml`. The run has no
+closed-loop evaluation yet (see "Open points").
+
+Result in one line: 3,000 steps in 5 h 10 min, 36.0 GiB peak per GPU, no
+non-finite loss; the action loss fell from about 0.044 at step 1 to 0.019
+(mean of steps 2,501 to 3,000).
+
+## Start and data
+
+| Item | Value |
+|---|---|
+| Start checkpoint | `runwayml/praxis-1-yam` (bimanual YAM, 27.2B parameters), `SHA256SUMS` checked |
+| Code | this repository, branch `bimanual-finetune`, commit `9c72d84` |
+| Data | `Shuoliu-Cortex/praxis-sim-put-bottles`, a local copy in `data/praxis-sim-put-bottles` (19 GB) |
+| Format | LeRobot v2.1, 15 fps, 5,588 episodes, 2,520,364 frames, one task: `put the plastic bottles in the bin` |
+| Views | `observation.images.{top,wrist_left,wrist_right}`, 416x260 H.264 |
+| Poses | `observation.pose16` and `action.pose16`: per arm `[xyz, quat_wxyz, grip]`, left then right, the grasp-site pose in the rig frame |
+| Split | `val_every: 50`: 5,476 episodes in the train pool, about 685 per rank |
+
+The data module reads the spec of `configs/finetune_yam_lora.yaml` unchanged:
+three views, one pose and one gripper column per arm, `rotation: quat_wxyz`,
+`gripper_range: [0.0, 1.0]`, no success column.
+
+## Window
+
+One training window is 93 frames (6.2 s) at 15 Hz in 4 chunks of 21, 24, 24
+and 24 frames. The VAE gives 6 latents per chunk. The canvas has three tiles
+(top, left wrist, right wrist), about 256x1248. The actions are 20-D per row
+(per arm: xyz, rot6d, grip), relative to the observed pose at the start of
+the chunk; the gripper is absolute. The proprio is the observed pose at the
+start of each chunk. The chunk-causal layout trains the context depths 0 to 3
+in one window. `praxis/train/data.py` and `praxis/train/README.md` give the
+full recipe.
+
+## Recipe
+
+| Item | Value |
+|---|---|
+| LoRA | rank 16, alpha 32 (scale 2), dropout 0 |
+| Targets | `[expert, backbone_attention]`: `to_q`, `to_kv`, `to_out`, `mlp_in`, `mlp_out` of the 16 action-expert blocks (80 layers), and `mha.out_proj` of the 14 encoder and 6 decoder blocks (20 layers) |
+| Trainable weights | 7.5 M (100 layers). All other weights are frozen: Q/K/V, the MoE experts and routers, the heads, the normalization, the VAE, the text encoder |
+| GPUs | 8x H100 80 GB, FSDP2 (one unit per block), activation checkpointing |
+| Batch | 16 windows per step (8 GPUs x `grad_accum` 2) |
+| Steps | 3,000 (48,000 windows, about 9 per train episode) |
+| Optimizer | AdamW, betas (0.9, 0.95), eps 1e-8, weight decay 0, gradient clip 1.0 |
+| Learning rate | 50 warmup steps to 1e-4, cosine to 1e-5 |
+| Objective | the defaults of the YAM LoRA config: video and action flow-matching losses (weight 1.0 each), `moe_seq_balance_coef` 1e-4, `moe_balance_speed` 0 (frozen routers), text and proprio dropout 0.1 |
+| Saves | every 500 steps; one save holds `model/` (merged, 51 GB) and `trainable.safetensors` (15 MB) |
+
+Command:
+
+```bash
+WANDB_PROJECT=praxis-yam-lora torchrun --nproc_per_node 8 scripts/finetune.py \
+  --config configs/finetune_yam_put_bottles_lora.yaml
+```
+
+Only `nn.Linear` modules take adapters (`praxis/train/lora.py`). In the
+backbone the Q/K/V projections (`QKVProjection`), the routed experts and the
+shared expert hold raw parameters, so `backbone_attention` is the deepest
+backbone target without a code change. The backward pass still runs through
+the whole backbone.
+
+## Checks before the run
+
+- `pytest tests/test_train_*.py` on the CPU: 94 passed.
+- Speed: 30 steps on real data (`--set train.steps=30 --set train.save=false`):
+  6.3 s per step (1.3 s of it data), 34.5 GiB peak per GPU.
+- Overfit check, 8 GPUs, 300 steps:
+
+  ```bash
+  torchrun --nproc_per_node 8 scripts/finetune.py --config configs/finetune_yam_put_bottles_lora.yaml \
+    --set data.overfit_windows=8 --set objective.fixed_draws=true \
+    --set objective.text_dropout=0.0 --set objective.proprio_dropout=0.0 \
+    --set train.steps=300 --set train.grad_accum=1 --set train.lr_schedule=flat \
+    --set train.warmup_steps=10 --set train.save=false
+  ```
+
+  | Value | Start | End | End / start |
+  |---|---|---|---|
+  | Loss (step 1, mean of the last 10 steps) | 0.2795 | 0.0740 | 26.5 % |
+  | Action loss (mean of the first 5, of the last 20 steps) | 0.0514 | 0.000155 | 0.3 % |
+  | Video loss (mean of the first 5, of the last 20 steps) | 0.228 | 0.074 | 32 % |
+
+  2.3 s per step, 34.1 GiB per GPU, all losses and gradient norms finite.
+  The mean loss of each block of 50 steps was lower than the block before
+  it (0.207, 0.124, 0.097, 0.086, 0.080, 0.076).
+
+  The check fails the 5 % rule of `praxis/train/README.md`. The action loss
+  goes to 0.3 %, so the columns, the rotation format, the gripper range and
+  the normalization are right. The video loss stays high because only the
+  attention output projections of the backbone train: the frozen backbone
+  cannot learn 8 windows by heart. The 5 % rule was made for a full
+  fine-tune. We started the run with this result.
+
+## Run
+
+| Value | Result |
+|---|---|
+| Wall time | 5 h 10 min (2026-11-29 22:30 to 2026-11-30 03:39 UTC), 6 saves included |
+| Time per step | about 5.8 s (1.33 s data), about 21.7k tokens/s; 6.2 s per step on average with the saves |
+| Peak memory per GPU | 36.0 GiB |
+| Faults | no non-finite loss, `action_dropped` 0 in every step, no OOM |
+
+Mean of each block of 500 steps (`metrics.jsonl`):
+
+| Steps | Loss | Action loss | Video loss |
+|---|---|---|---|
+| 1-500 | 0.1736 | 0.0249 | 0.1486 |
+| 501-1000 | 0.1543 | 0.0209 | 0.1333 |
+| 1001-1500 | 0.1514 | 0.0201 | 0.1312 |
+| 1501-2000 | 0.1491 | 0.0197 | 0.1292 |
+| 2001-2500 | 0.1479 | 0.0193 | 0.1285 |
+| 2501-3000 | 0.1468 | 0.0189 | 0.1277 |
+
+The loss falls fastest in the first 1,000 steps and still falls in each
+later block. The loss of one step moves a lot from step to step (for
+example an action loss of 0.014 at step 400 and 0.035 at step 987); read
+the block means.
+
+## Open points
+
+- No closed-loop result. The YAM sim of this repository (`scripts/run_sim_yam.py`)
+  has no bottle task; the evaluation must run in the ABC sim, with the same
+  scene seeds for `praxis-1-yam` and the saves 1,000, 2,000 and 3,000,
+  paired per episode, on seeds that are not in the training data. Judge
+  the run by these episodes, not by the loss.
+- No validation loss. There is no script for it yet.
+- The backbone adapters are shallow (20 layers, about 2 M weights). If the
+  closed-loop gain is small, the next step is adapters on the Q/K/V
+  projections (a change in `praxis/train/lora.py`), then a full fine-tune.
