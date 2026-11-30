@@ -2,12 +2,13 @@
 
 This file reports one fine-tune run: `praxis-1-yam` with LoRA adapters on the
 action expert and on the backbone attention, on 8 H100 GPUs with FSDP. The
-config is `configs/finetune_yam_put_bottles_lora.yaml`. The run has no
-closed-loop evaluation yet (see "Open points").
+config is `configs/finetune_yam_put_bottles_lora.yaml`.
 
 Result in one line: 3,000 steps in 5 h 10 min, 36.0 GiB peak per GPU, no
 non-finite loss; the action loss fell from about 0.044 at step 1 to 0.019
-(mean of steps 2,501 to 3,000).
+(mean of steps 2,501 to 3,000). In the ABC sim, the save of step 3,000
+succeeds in 12 of 20 episodes and puts 64 of 81 bottles in the bin, where
+`praxis-1-yam` succeeds in none (see "Closed-loop evaluation").
 
 ## Start and data
 
@@ -121,14 +122,71 @@ later block. The loss of one step moves a lot from step to step (for
 example an action loss of 0.014 at step 400 and 0.035 at step 987); read
 the block means.
 
+## Closed-loop evaluation
+
+The YAM sim of this repository (`scripts/run_sim_yam.py`) has no bottle
+task, so the evaluation runs in the ABC sim (`abc_sim`, task
+`put_plastic_bottles_in_bin`), with the praxis client of the ABC repository
+(`abc_minimal/praxis_policy.py`, `eval_policy.py --config
+configs/eval_praxis.yaml`) against `praxis.serve` on the save of step 3,000.
+
+| Item | Value |
+|---|---|
+| Server | `praxis.serve`, commit `9c72d84`, `outputs/yam_put_bottles_lora/step-003000/model`; `schedule=chunked`, `exec_horizon` 24, `num_steps` 2, `cfg_scale` 1.0, `max_context_chunks` 1 |
+| Episodes | 20 scenes, ABC scene seed 20260511, 2 to 6 bottles per scene; episode `i` samples with `sample_seed` `i` |
+| Horizon | 1,770 rows at 15 Hz (118 s), each row 2 sim steps at 30 Hz (3,540 steps) |
+| Start pose | the ABC start pose (`init_q` of `configs/eval_praxis.yaml`) |
+| Views | top, left wrist, right wrist, rendered by the ABC sim (mjwarp) at 416x260, JPEG 90 |
+| Client | grasp-site FK of the sim joints into the rig frame (the frame of the training data), IK of each returned row; the client plays whole chunks |
+| Prompt | `put the plastic bottles in the bin` (the prompt of the training data) |
+| Success | every bottle of the scene in the bin |
+
+| Policy | Success | Bottles in the bin |
+|---|---|---|
+| `praxis-1-yam` (no fine-tune) | 0 / 20 | 0 |
+| LoRA on the action expert only (rank 16, 1,200 steps, a first try) | 0 / 4 (stopped) | 0 |
+| **This run, step 3,000** | **12 / 20 (60 %)** | **64 / 81 (79 %)**, mean progress 0.82 |
+
+The episodes 0 to 9 of `praxis-1-yam` use the same scenes as this run. Its
+episodes 10 to 19 ran again on scene seed 20260521 after a dropped
+connection; none of its 20 episodes put a bottle in the bin. The
+expert-only LoRA reached the bottles but grasped none.
+
+Per episode (step 3,000):
+
+| Episode | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Bottles | 5/5 | 5/5 | 3/4 | 4/4 | 3/3 | 2/3 | 3/3 | 2/2 | 3/6 | 2/2 |
+| Sim steps | 1,990 | 3,260 | 3,540 | 1,868 | 1,441 | 3,540 | 678 | 393 | 3,540 | 1,404 |
+
+| Episode | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Bottles | 1/6 | 3/5 | 3/5 | 3/3 | 6/6 | 3/3 | 1/3 | 4/5 | 2/2 | 6/6 |
+| Sim steps | 3,540 | 3,540 | 3,540 | 888 | 2,038 | 1,138 | 3,540 | 3,540 | 472 | 2,373 |
+
+Every failure runs out of time with bottles in the bin; 6 of the 8 miss one
+or two bottles. Scenes with 5 or 6 bottles also succeed (episodes 0, 1, 14,
+19). The command rows stay in the training range: the first row of a chunk
+is 2 to 5 mm from the observed pose, the lowest target is 0.36 m (the table
+is at 0.311 m), and the IK error is about 0.1 mm.
+
 ## Open points
 
-- No closed-loop result. The YAM sim of this repository (`scripts/run_sim_yam.py`)
-  has no bottle task; the evaluation must run in the ABC sim, with the same
-  scene seeds for `praxis-1-yam` and the saves 1,000, 2,000 and 3,000,
-  paired per episode, on seeds that are not in the training data. Judge
-  the run by these episodes, not by the loss.
+- Only the save of step 3,000 has a closed-loop result. The saves 1,000 and
+  2,000 and a longer run tell whether more steps help; the loss still falls
+  at step 3,000.
+- It is not checked whether the 20 evaluation scenes are in the training
+  data. The training episodes come from the same task generator of the ABC
+  sim.
+- About 8 % of the y and z targets of the sim data fall outside the
+  `action_q01`/`action_q99` of the checkpoint and are clipped to [-1, 1]:
+  within one chunk the sim arms move up to 0.6 m in y, the real data about
+  0.2 m. The heads and the normalization stay those of the checkpoint, so
+  the model cannot command the largest moves. New norm stats and heads for
+  the bimanual rig (`scripts/compute_norm_stats.py` and
+  `scripts/init_heads.py` are single-arm) may speed up the episodes that
+  run out of time.
 - No validation loss. There is no script for it yet.
-- The backbone adapters are shallow (20 layers, about 2 M weights). If the
-  closed-loop gain is small, the next step is adapters on the Q/K/V
-  projections (a change in `praxis/train/lora.py`), then a full fine-tune.
+- The backbone adapters are shallow (20 layers, about 2 M weights). The next
+  step for a larger gain is adapters on the Q/K/V projections (a change in
+  `praxis/train/lora.py`), then a full fine-tune.
